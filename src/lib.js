@@ -13,12 +13,16 @@ export class HttpError extends Error {
 }
 
 // ─── Fetch ─────────────────────────────────────────────────────
-// Cache di memori isolate: caches.default tidak aktif di *.workers.dev, jadi tanpa ini
-// setiap request aplikasi menembak ChordTela langsung dan mudah kena tantangan Cloudflare.
-const FRESH_MS = 10 * 60e3;       // dipakai langsung tanpa fetch
-const STALE_MS = 24 * 60 * 60e3;  // dipakai hanya bila sumber sedang memblokir
-const mem = new Map();            // url -> { html, at }
-const inflight = new Map();       // url -> Promise (gabungkan request kembar)
+// Lapisan cache: memori isolate -> KV (opsional, binding CACHE) -> sumber.
+// Data lama (stale) langsung dipakai, lalu diperbarui di latar belakang.
+const FRESH_MS = 10 * 60e3;            // dipakai langsung tanpa fetch
+const STALE_MS = 7 * 24 * 60 * 60e3;   // masih boleh dipakai sambil refresh di belakang
+const COOL_MS = 60e3;                  // jeda refresh latar belakang setelah sumber memblokir
+const mem = new Map();                 // url -> { html, at }
+const inflight = new Map();            // url -> Promise (gabungkan request kembar)
+let ENV = {}, CTX = null, coolUntil = 0;
+
+export function init(env, ctx) { ENV = env || {}; CTX = ctx || null; }
 
 const UAS = [
   UA,
@@ -27,19 +31,53 @@ const UAS = [
 ];
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-function remember(url, html) {
+const kvKey = url => 'p:' + url.slice(0, 480);
+async function kvGet(url) {
+  if (!ENV.CACHE) return null;
+  try { return await ENV.CACHE.get(kvKey(url), 'json'); } catch { return null; }
+}
+function memSet(url, entry) {
   if (mem.size > 150) mem.delete(mem.keys().next().value);
-  mem.set(url, { html, at: Date.now() });
+  mem.set(url, entry);
+}
+function remember(url, html) {
+  const entry = { html, at: Date.now() };
+  memSet(url, entry);
+  if (ENV.CACHE && CTX) {
+    CTX.waitUntil(
+      ENV.CACHE.put(kvKey(url), JSON.stringify(entry), { expirationTtl: STALE_MS / 1000 }).catch(() => {})
+    );
+  }
 }
 
 async function getText(url, attempts = 3) {
-  const hit = mem.get(url);
-  if (hit && Date.now() - hit.at < FRESH_MS) return hit.html;
+  let hit = mem.get(url);
+  if (!hit) {
+    hit = await kvGet(url);
+    if (hit) memSet(url, hit);
+  }
+  if (hit) {
+    const age = Date.now() - hit.at;
+    if (age < FRESH_MS) return hit.html;
+    if (age < STALE_MS) {
+      refreshBg(url, hit);
+      return hit.html;
+    }
+  }
+  return load(url, attempts, hit);
+}
 
+function load(url, attempts, stale) {
   if (inflight.has(url)) return inflight.get(url);
-  const job = fetchText(url, attempts, hit).finally(() => inflight.delete(url));
+  const job = fetchText(url, attempts, stale).finally(() => inflight.delete(url));
   inflight.set(url, job);
   return job;
+}
+
+function refreshBg(url, hit) {
+  if (Date.now() < coolUntil || inflight.has(url)) return;
+  const job = load(url, 2, hit).catch(() => {});
+  if (CTX) CTX.waitUntil(job);
 }
 
 async function fetchText(url, attempts, stale) {
@@ -50,30 +88,22 @@ async function fetchText(url, attempts, stale) {
       const res = await fetch(url, {
         headers: {
           'User-Agent': UAS[(attempt - 1) % UAS.length],
-          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,application/json;q=0.8,*/*;q=0.7',
           'Accept-Language': 'id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7',
           'Upgrade-Insecure-Requests': '1',
         },
         redirect: 'follow',
-        // cache edge Cloudflare untuk subrequest; hanya respons sukses yang disimpan
-        cf: {
-          cacheEverything: true,
-          cacheTtlByStatus: { '200-299': 1800, '300-599': 0 },
-        },
+        cf: { cacheEverything: true, cacheTtlByStatus: { '200-299': 1800, '300-599': 0 } },
       });
 
       const html = await res.text();
 
       if (
-        res.status === 403 ||
-        res.status === 429 ||
-        res.status === 503 ||
+        res.status === 403 || res.status === 429 || res.status === 503 ||
         /Just a moment|Attention Required|cf-chl-|challenge-platform/i.test(html.slice(0, 5000))
       ) {
-        throw new HttpError(
-          'ChordTela sedang membatasi request (Cloudflare/rate limit). Coba lagi beberapa saat.',
-          502
-        );
+        coolUntil = Date.now() + COOL_MS;
+        throw new HttpError('ChordTela sedang membatasi request (Cloudflare/rate limit). Coba lagi beberapa saat.', 502);
       }
 
       if (!res.ok) {
@@ -81,13 +111,7 @@ async function fetchText(url, attempts, stale) {
           `Sumber membalas HTTP ${res.status} untuk ${new URL(url).pathname}`,
           res.status >= 500 ? 502 : res.status
         );
-
-        // Respons server sementara dapat dicoba ulang.
-        if (res.status >= 500 && attempt < attempts) {
-          lastError = error;
-          await sleep(500 * attempt);
-          continue;
-        }
+        if (res.status >= 500 && attempt < attempts) { lastError = error; await sleep(500 * attempt); continue; }
         throw error;
       }
 
@@ -102,20 +126,46 @@ async function fetchText(url, attempts, stale) {
     } catch (error) {
       if (error instanceof HttpError && error.status !== 502) throw error;
       lastError = error;
-
       if (attempt >= attempts) break;
-      await sleep(600 * attempt); // jeda sebelum coba lagi (sebelumnya langsung tanpa jeda)
+      await sleep(600 * attempt);
     }
   }
 
-  // Sumber memblokir: lebih baik data lama daripada layar error.
   if (stale && Date.now() - stale.at < STALE_MS) return stale.html;
 
   if (lastError instanceof HttpError) throw lastError;
-  throw new HttpError(
-    `Tidak dapat mengambil halaman ChordTela: ${lastError?.message || 'network error'}`,
-    502
-  );
+  throw new HttpError(`Tidak dapat mengambil halaman ChordTela: ${lastError?.message || 'network error'}`, 502);
+}
+
+// Dipanggil Cron Trigger: isi cache lebih dulu supaya request dari app hampir selalu kena cache.
+export async function warm() {
+  const urls = [BASE, `${BASE}/daftar-isi`, ...CATEGORIES.map(c => `${BASE}/chord-gitar-${c}`)];
+  for (const u of urls) {
+    try { await fetchText(u, 2, null); } catch {}
+    await sleep(1500);
+  }
+}
+
+// ─── Fallback: feed Blogger (JSON) ─────────────────────────────
+// Dipakai bila halaman HTML diblokir. Hanya jalan kalau situs sumber memang berbasis Blogger.
+async function feed(kind, params) {
+  const txt = await getText(`${BASE}/feeds/posts/${kind}?alt=json&${params}`, 2);
+  let j;
+  try { j = JSON.parse(txt); } catch { throw new HttpError('Feed ChordTela tidak bisa dibaca.', 502); }
+  return j.feed?.entry || [];
+}
+const entryItem = e => ({
+  title: tidyTitle(e.title?.$t || ''),
+  url: (e.link || []).find(l => l.rel === 'alternate')?.href || '',
+});
+const esc = s => String(s).replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+async function chordFromFeed(parsed, semi) {
+  const [e] = await feed('default', `path=${encodeURIComponent(parsed.pathname)}&max-results=1`);
+  const body = e?.content?.$t;
+  if (!body) return null;
+  const page = `<html><body><h1>${esc(e.title?.$t || '')}</h1><div class="post-body">${body}</div></body></html>`;
+  return parseChordPage(page, parsed.href, semi);
 }
 
 const abs = h => {
@@ -314,20 +364,23 @@ function parseChordPage(html, url, semi) {
 
 // ─── Scrapers ──────────────────────────────────────────────────
 export async function home() {
-  const $ = cheerio.load(await getText(BASE));
-  const w = $('.widget_recent_entries')
-    .map((_, el) => [links($, $(el).find('li a'))])
-    .get();
+  try {
+    const $ = cheerio.load(await getText(BASE));
+    const w = $('.widget_recent_entries')
+      .map((_, el) => [links($, $(el).find('li a'))])
+      .get();
 
-  let latest = w[0] || [];
-  if (!latest.length) latest = postLinks($).slice(0, 30);
+    let latest = w[0] || [];
+    if (!latest.length) latest = postLinks($).slice(0, 30);
+    if (latest.length) return { success: true, source: BASE, latest, featured: w[1] || [] };
+  } catch (e) {
+    if (!(e instanceof HttpError) || e.status !== 502) throw e;
+  }
 
-  return {
-    success: true,
-    source: BASE,
-    latest,
-    featured: w[1] || [],
-  };
+  const entries = await feed('summary', 'max-results=30');
+  const latest = entries.map(entryItem).filter(i => i.title && i.url);
+  if (!latest.length) throw new HttpError('Beranda ChordTela kosong.', 502);
+  return { success: true, source: BASE + ' (feed)', latest, featured: [] };
 }
 
 export async function daftarIsi() {
@@ -395,13 +448,20 @@ export async function chord(url, semi = 0) {
   // belum termuat/berbeda. Tidak mengubah URL lagu yang diminta.
   let lastHtml = '';
 
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    const html = await getText(parsed.href);
-    lastHtml = html;
-
-    const result = parseChordPage(html, parsed.href, semi);
+  try {
+    lastHtml = await getText(parsed.href);
+    const result = parseChordPage(lastHtml, parsed.href, semi);
     if (result) return result;
+  } catch (err) {
+    const alt = err instanceof HttpError && err.status === 502
+      ? await chordFromFeed(parsed, semi).catch(() => null)
+      : null;
+    if (alt) return alt;
+    throw err;
   }
+
+  const alt = await chordFromFeed(parsed, semi).catch(() => null);
+  if (alt) return alt;
 
   // Diagnostik ringan agar pesan error tidak menyesatkan.
   const $ = cheerio.load(lastHtml);
@@ -561,6 +621,25 @@ async function cseCall(c, q, start) {
 
 export async function search(q, debug = false) {
   if (!q) throw new HttpError('Parameter q wajib diisi', 400);
+
+  try {
+    return await searchCse(q, debug);
+  } catch (e) {
+    if (debug) throw e;
+    try {
+      const items = (await feed('summary', `q=${encodeURIComponent(q)}&max-results=20`))
+        .map(entryItem)
+        .filter(i => i.title && POST_RE.test(i.url));
+      if (!items.length) throw e;
+      const { data, loose } = rank(items, q);
+      return { success: true, query: q, source: 'feed', total: data.length, loose, data };
+    } catch {
+      throw e;
+    }
+  }
+}
+
+async function searchCse(q, debug) {
 
   const c = await cseInit();
   const [p1, p2] = await Promise.allSettled([
