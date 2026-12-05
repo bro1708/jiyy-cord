@@ -11,6 +11,6 @@
     "cheerio": "^1.0.0"
   },
   "devDependencies": {
-    "wrangler": "^3.90.0"
+    "wrangler": "^4.0.0"
   }
 }
