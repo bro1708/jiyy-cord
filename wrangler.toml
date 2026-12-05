@@ -16,8 +16,7 @@ crons = ["0 */3 * * *"]
 [vars]
 CACHE_MINUTES = "30"
 
-# Cache awet antar-isolate (sangat disarankan). Buat dulu di dashboard:
-# Workers & Pages -> KV -> Create namespace "jiyy-cord-cache", lalu hapus tanda # dan isi id-nya.
-# [[kv_namespaces]]
-# binding = "CACHE"
-# id = "ISI_ID_NAMESPACE_KV"
+# Cache awet antar-isolate
+[[kv_namespaces]]
+binding = "CACHE"
+id = "4b828bee72374bf8b0367c0bc5913bc3"
