@@ -1,6 +1,6 @@
 name = "jiyy-cord"
 main = "src/index.js"
-compatibility_date = "2024-12-01"
+compatibility_date = "2025-06-01"
 compatibility_flags = ["nodejs_compat"]
 
 [placement]
@@ -9,5 +9,15 @@ mode = "smart"
 [assets]
 directory = "./public"
 
+# Isi cache otomatis tiap 3 jam
+[triggers]
+crons = ["0 */3 * * *"]
+
 [vars]
 CACHE_MINUTES = "30"
+
+# Cache awet antar-isolate (sangat disarankan). Buat dulu di dashboard:
+# Workers & Pages -> KV -> Create namespace "jiyy-cord-cache", lalu hapus tanda # dan isi id-nya.
+# [[kv_namespaces]]
+# binding = "CACHE"
+# id = "ISI_ID_NAMESPACE_KV"
