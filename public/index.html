@@ -89,10 +89,13 @@ button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
 #wrap h1{font-size:26px;line-height:1.15;padding:0 2px}
 #wrap .sub2{margin:6px 2px 16px;font-size:13px;color:var(--mute)}
 .paper{padding:16px;overflow-x:auto;border:1px solid var(--line);border-radius:var(--r)}
-#sheet{font:14px/1.65 var(--mono);white-space:pre;tab-size:4;color:#e6e6e6}
+#sheet{font:15px/1.7 var(--ui);white-space:pre;color:#e6e6e6}
+#sheet .ln{min-height:1.7em}
+#sheet .cl{position:relative;height:1.7em}
+#sheet .cl b{position:absolute;top:0}
 #sheet.swap{animation:swap .25s}
 @keyframes swap{from{opacity:.3}}
-#sheet b,#sheet .tbi-tooltip{font-weight:700;color:var(--g)}
+#sheet b{font-weight:400;color:var(--g)}
 #sheet span.custom,#sheet img{display:none}
 #sheet a{color:inherit;text-decoration:none}
 #dock{position:fixed;left:12px;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));max-width:480px;margin:0 auto;z-index:60;
@@ -375,9 +378,53 @@ async function search(q){
 $('#f').addEventListener('submit',e=>{e.preventDefault();search($('#q').value)});
 
 const song=$('#song'),sheet=$('#sheet'),wrap=$('#wrap'),dock=$('#dock');
-let cur={url:'',semi:0,title:''},memo=new Map(),size=14;
+let cur={url:'',semi:0,title:''},memo=new Map(),size=15,model=[],sheetOk=false;
 
+// Baris chord diposisikan dengan mengukur lebar lirik di bawahnya, jadi font proporsional tetap sejajar.
+function toModel(fr){
+  const L=[[]];
+  const walk=(n,c)=>{
+    if(n.nodeType===3){n.data.split('\n').forEach((t,i)=>{if(i)L.push([]);if(t)L[L.length-1].push({t,c})})}
+    else if(n.nodeType===1){
+      if(n.nodeName==='BR'){L.push([]);return}
+      if(n.matches('span.custom,img'))return;
+      const k=c||n.matches('b,.tbi-tooltip');
+      n.childNodes.forEach(x=>walk(x,k));
+    }
+  };
+  fr.childNodes.forEach(x=>walk(x,false));
+  return L;
+}
+const cvs=document.createElement('canvas').getContext('2d');
+function renderSheet(){
+  cvs.font=size+'px Jiyy';
+  const w=t=>cvs.measureText(t).width,zero=w('0');
+  const onlyChord=l=>l.length&&l.some(x=>x.c)&&l.every(x=>x.c||!x.t.trim());
+  const out=model.map((line,i)=>{
+    const row=mk('div','ln');
+    if(onlyChord(line)){
+      const nx=model[i+1]||[],lyr=nx.map(x=>x.t).join(''),useL=nx.length&&!onlyChord(nx)&&lyr.trim();
+      row.className='ln cl';let col=0,last=-1e9;
+      line.forEach(x=>{
+        const lead=x.t.length-x.t.trimStart().length,txt=x.t.trim(),c0=col+lead;col+=x.t.length;
+        if(!x.c||!txt)return;
+        let px=useL?w(lyr.slice(0,c0))+Math.max(0,c0-lyr.length)*w(' '):c0*zero;
+        px=Math.max(px,last+zero*.6);last=px+w(txt);
+        const b=mk('b','',txt);b.style.left=px+'px';row.append(b);
+      });
+    }else if(line.length){
+      line.forEach(x=>row.append(x.c?mk('b','',x.t):document.createTextNode(x.t)));
+    }
+    return row;
+  });
+  sheet.replaceChildren(...out);
+}
+function showSheet(fr){
+  model=toModel(fr);sheetOk=true;renderSheet();
+  if(document.fonts)document.fonts.load('15px Jiyy').then(()=>{if(sheetOk)renderSheet()});
+}
 function sheetSkeleton(){
+  sheetOk=false;
   const s=mk('div','skl');
   [90,70,55,85,40,75,62,88].forEach(w=>{const i=mk('i');i.style.width=w+'%';s.append(i)});
   sheet.replaceChildren(s);
@@ -403,14 +450,14 @@ async function loadSong(semi,first){
     memo.set(key,d);
     if(cur.url!==url||cur.semi!==semi)return;
     if(d.title){const t=tidy(d.title);$('#st').textContent=t;$('#sn').textContent=t}
-    sheet.replaceChildren(clean(d.contentHtml));
+    showSheet(clean(d.contentHtml));
     sheet.classList.remove('swap');sheet.offsetWidth;sheet.classList.add('swap');
     prog();
   }catch(e){
     if(cur.url!==url||cur.semi!==semi)return;
     const n=mk('div','note',e.message),b=mk('button','pill rip');
     b.append(ico('redo'),document.createTextNode('Coba lagi'));b.onclick=()=>loadSong(semi,true);
-    n.append(document.createElement('br'),b);sheet.replaceChildren(n);
+    n.append(document.createElement('br'),b);sheetOk=false;sheet.replaceChildren(n);
   }
 }
 $('#tm').onclick=()=>{if(cur.semi>-11)loadSong(cur.semi-1)};
@@ -430,7 +477,7 @@ addEventListener('popstate',()=>{
 });
 $('#dk').onclick=()=>dock.classList.toggle('min');
 
-function setSize(n){size=Math.max(10,Math.min(26,n));sheet.style.fontSize=size+'px'}
+function setSize(n){size=Math.max(10,Math.min(26,n));sheet.style.fontSize=size+'px';if(sheetOk)renderSheet()}
 $('#fm').onclick=()=>setSize(size-1);
 $('#fp').onclick=()=>setSize(size+1);
 
